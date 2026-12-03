@@ -1,36 +1,102 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# デジタルツイン 体験デモ
 
-## Getting Started
+LiDAR で計測した点群から 3D モデルを作り、その上でシミュレーションするまでの流れを、ブラウザだけで試せる学習用のデモアプリです。
 
-First, run the development server:
+市販のデジタルツイン製品が内部で行っている処理（計測 → 前処理 → モデル化 → シミュレーション）を、小さく、読めるコードで再現しています。
+
+![STEP 3: 点群から作った 3D モデル](docs/images/step3-model.jpg)
+
+## できること
+
+### STEP 1. 計測（LiDAR スキャン）
+
+![STEP 1: LiDAR スキャンの再生](docs/images/step1-scan.jpg)
+
+- 3 地点に置いた LiDAR スキャナが空間を測る様子を、測定順にアニメーションで再生します。
+- 点の色を「カメラの色」「反射強度」「高さ」「スキャン地点」で切り替えられます。地点ごとに色分けすると、物の裏側が死角になり、複数地点の合成で埋まる様子がわかります。
+- 自分の PLY ファイル（iPhone の LiDAR スキャンアプリや CloudCompare から書き出したもの）も読み込めます。
+
+### STEP 2. 前処理
+
+- ボクセルダウンサンプリングで点を間引き、密度をそろえます（約 31 万点 → 約 9 万点）。
+
+### STEP 3. モデル化
+
+- RANSAC で床・壁・天井・机などの平面を自動で検出します。
+- 検出した面に、近くの点の色を画像として焼き付けます（テクスチャベイク）。ポスター・ホワイトボード・本棚・ラグが、面の画像として再現されます。
+- 面を選んで、サンプル画像や手元の写真を貼り付けられます。
+
+### STEP 4. シミュレーション
+
+![STEP 4: ロボットの経路計画と What-if](docs/images/step4-simulation.jpg)
+
+- 点群から床の占有グリッド（通れるマス／障害物／ぶつかる範囲／未計測）を作ります。
+- 床をクリックしてスタートとゴールを置くと、A* 探索で経路を計算し、ロボットが走ります。
+- 仮想の障害物（紫の箱）を置くと経路が計画し直されます。「ここに棚を置いたら通れるか」を、現場を動かさずに確かめられます。
+
+## 使っている技術
+
+| STEP | 技術 | 実装 |
+| --- | --- | --- |
+| 1 | ToF 測距、極座標→直交座標、PLY 形式 | `lib/twin/ply.ts`、`scripts/generate-sample.mjs` |
+| 2 | ボクセルダウンサンプリング | `lib/twin/processing.ts` |
+| 3 | RANSAC、最小二乗による平面当てはめ、テクスチャベイク | `lib/twin/ransac.ts`、`lib/twin/texture.ts` |
+| 4 | 占有グリッド、A* 探索、経路の平滑化 | `lib/twin/occupancy.ts` |
+
+画面は [Next.js](https://nextjs.org/)（App Router）、3D 表示は [three.js](https://threejs.org/) です。点群処理のアルゴリズムは外部ライブラリを使わず、TypeScript で書いています。
+
+## 起動
+
+Node.js 20.9 以上が必要です。
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+http://localhost:3000 を開いてください。
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+> `127.0.0.1` で開くと、Next.js の開発サーバが開発用リソースへのアクセスをブロックするため、画面は表示されても操作できません。
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## サンプルデータ
 
-## Learn More
+`public/samples/` にあります。すべてスクリプトで生成した合成データで、実在の建物を計測したものではありません。
 
-To learn more about Next.js, take a look at the following resources:
+| ファイル | 内容 |
+| --- | --- |
+| `office-scan.ply` | 8m × 6m の仮想オフィスを 3 地点からスキャンした点群（約 31 万点、binary PLY）。属性は xyz・RGB・反射強度・スキャン地点番号。距離ノイズ、窓ガラスでの欠け、まれな外れ値も再現しています |
+| `poster.png` / `carpet.png` | STEP 3 で面に貼るサンプル画像 |
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+`npm run generate:sample` で作り直せます。部屋のレイアウトやスキャン地点、角度分解能は `scripts/generate-sample.mjs` の冒頭で変えられます。
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## 自分のデータを使う
 
-## Deploy on Vercel
+STEP 1 の「自分の PLY ファイルを読み込む」から読み込めます。
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+- 対応形式: PLY（ascii / binary_little_endian / binary_big_endian）
+- 必須の属性: `x` `y` `z`
+- 任意の属性: `red` `green` `blue`（色）、`intensity`（反射強度）、`scan_id`（スキャン地点）
+- Z 軸が上のデータで表示が倒れる場合は、「Z 軸が上のデータとして扱う」にチェックを入れてください。
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## 簡略化していること
+
+学習用のため、実際の製品とは次の点が違います。
+
+- 複数地点の合成（レジストレーション）は済んだ状態のデータを使っています。実際には ICP などで位置合わせをします。
+- モデル化は平面だけです。曲面や細かな物は、点群のまま残ります。
+- 同じ平面にある離れた領域は、最も大きい塊だけを面にしています。
+- 処理はすべてブラウザのメインスレッドで行うため、数百万点を超えるデータでは重くなります。
+
+## スクリプト
+
+| コマンド | 内容 |
+| --- | --- |
+| `npm run dev` | 開発サーバを起動 |
+| `npm run build` | 本番用にビルド |
+| `npm run typecheck` | 型チェック |
+| `npm run lint` | lint |
+| `npm run generate:sample` | サンプルデータを生成 |
+
+## ライセンス
+
+[MIT License](LICENSE)

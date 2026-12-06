@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { planCoverage, type LaneAxis } from "@/lib/twin/coverage";
 import {
   buildOccupancy,
   CELL_FREE,
@@ -19,6 +20,9 @@ import { TwinViewer, type ClickTarget } from "./viewer";
 
 const SAMPLE_URL = "/samples/office-scan.ply";
 const ROBOT_SPEED = 0.8; // m/s
+/** お掃除ロボットの走行速度（家庭用の一般的な値） */
+const CLEAN_SPEED = 0.3; // m/s
+const PLAYBACK_OPTIONS = [1, 5, 20];
 
 type Step = 1 | 2 | 3 | 4;
 const STEPS: { id: Step; title: string; short: string }[] = [
@@ -46,6 +50,13 @@ const VOXEL_OPTIONS = [
 type Detection = { source: PointCloud; planes: DetectedPlane[]; labels: Int16Array; ms: number };
 type PlaneImage = { url: string; name: string; tile: number | null };
 type ClickMode = "start" | "goal" | "obstacle";
+type SimMode = "route" | "coverage";
+
+const formatDuration = (sec: number) => {
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return m ? `${m} 分 ${s} 秒` : `${s} 秒`;
+};
 
 export default function DigitalTwinApp() {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -65,6 +76,9 @@ export default function DigitalTwinApp() {
   const [planeColorView, setPlaneColorView] = useState(false);
   const [selectedPlane, setSelectedPlane] = useState<number | null>(null);
   const [planeImages, setPlaneImages] = useState<Record<number, PlaneImage>>({});
+  const [simMode, setSimMode] = useState<SimMode>("route");
+  const [laneAxis, setLaneAxis] = useState<LaneAxis>("x");
+  const [playback, setPlayback] = useState(5);
   const [clickMode, setClickMode] = useState<ClickMode>("start");
   const [start, setStart] = useState<[number, number] | null>(null);
   const [goal, setGoal] = useState<[number, number] | null>(null);
@@ -93,7 +107,7 @@ export default function DigitalTwinApp() {
     [step, working, robotRadius, obstacles],
   );
   const route = useMemo(() => {
-    if (!grid || !start || !goal) return null;
+    if (simMode !== "route" || !grid || !start || !goal) return null;
     const s = snapToFree(grid, start[0], start[1]);
     const g = snapToFree(grid, goal[0], goal[1]);
     if (!s || !g) return { path: null, length: 0 };
@@ -103,7 +117,12 @@ export default function DigitalTwinApp() {
     let length = 0;
     for (let i = 1; i < path.length; i++) length += Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]);
     return { path, length };
-  }, [grid, start, goal]);
+  }, [simMode, grid, start, goal]);
+  const coverage = useMemo(() => {
+    if (simMode !== "coverage" || !grid) return null;
+    const dock = start ? snapToFree(grid, start[0], start[1]) : null;
+    return planCoverage(grid, dock, robotRadius, laneAxis);
+  }, [simMode, grid, start, robotRadius, laneAxis]);
   const freeArea = useMemo(() => {
     if (!grid) return 0;
     let n = 0;
@@ -167,7 +186,7 @@ export default function DigitalTwinApp() {
       floor: (x, z) => {
         if (clickMode === "start") {
           setStart([x, z]);
-          setClickMode("goal");
+          if (simMode === "route") setClickMode("goal");
         } else if (clickMode === "goal") setGoal([x, z]);
         else setObstacles((prev) => [...prev, { id: Date.now(), x, z, w: 0.8, d: 0.8, h: 1.0 }]);
       },
@@ -242,11 +261,17 @@ export default function DigitalTwinApp() {
     const viewer = viewerRef.current;
     if (!viewer) return;
     viewer.setGridVisible(showGrid);
-    viewer.setMarkers(start, goal);
     viewer.setObstacles(obstacles);
-    viewer.setPath(route?.path ?? null, ROBOT_SPEED);
+    viewer.setRobotRadius(robotRadius);
+    if (simMode === "coverage") {
+      viewer.setMarkers(start, null);
+      viewer.setPath(coverage?.path ?? null, CLEAN_SPEED * playback, coverage);
+    } else {
+      viewer.setMarkers(start, goal);
+      viewer.setPath(route?.path ?? null, ROBOT_SPEED);
+    }
     viewer.setSimVisible(step === 4);
-  }, [grid, showGrid, start, goal, obstacles, route, step]);
+  }, [grid, showGrid, start, goal, obstacles, route, coverage, simMode, playback, robotRadius, step]);
 
   // ---------- 操作 ----------
   const playScan = () => {
@@ -498,20 +523,54 @@ export default function DigitalTwinApp() {
 
           {scan && step === 4 && (
             <>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    ["route", "経路探索（A*）"],
+                    ["coverage", "お掃除（網羅走行）"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setSimMode(id);
+                      if (id === "coverage" && clickMode === "goal") setClickMode("start");
+                    }}
+                    className={`rounded-md px-2 py-2 text-xs ${
+                      simMode === id ? "bg-sky-600 text-white" : "bg-slate-900 text-slate-300 hover:bg-slate-800"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
               <Section title="デジタルツインで「試す」">
-                <p>
-                  点群から床の<strong>占有グリッド</strong>（通れるマス／障害物のマス）を作り、お掃除ロボットや搬送ロボットが通れる経路を
-                  <strong>A*（エースター）探索</strong>で計算します。仮想の障害物を置けば、「ここに棚を置いたらロボットは通れるか」を、現場を動かさずに確かめられます。
-                </p>
+                {simMode === "route" ? (
+                  <p>
+                    点群から床の<strong>占有グリッド</strong>（通れるマス／障害物のマス）を作り、搬送ロボットなどが 2 点間を移動する経路を
+                    <strong>A*（エースター）探索</strong>で計算します。仮想の障害物を置けば、「ここに棚を置いたらロボットは通れるか」を、現場を動かさずに確かめられます。
+                  </p>
+                ) : (
+                  <p>
+                    お掃除ロボットのように、床のすみずみを塗りつぶすように走る経路を作ります（<strong>網羅走行</strong>
+                    ）。ロボットの幅ごとのレーンを行ったり来たりし（<strong>ブストロフェドン</strong>
+                    ）、行き止まりでは、まだ掃除していないいちばん近い場所へ移動します。走り終わると、壁際や家具の脚まわりなど、届かなかった場所が<strong>ピンク</strong>で表示されます。
+                  </p>
+                )}
               </Section>
               <Section title="クリックしたときの動作">
-                <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      ["start", "スタート"],
-                      ["goal", "ゴール"],
-                      ["obstacle", "障害物を置く"],
-                    ] as const
+                <div className={`grid gap-2 ${simMode === "route" ? "grid-cols-3" : "grid-cols-2"}`}>
+                  {(simMode === "route"
+                    ? ([
+                        ["start", "スタート"],
+                        ["goal", "ゴール"],
+                        ["obstacle", "障害物を置く"],
+                      ] as const)
+                    : ([
+                        ["start", "充電ドック"],
+                        ["obstacle", "障害物を置く"],
+                      ] as const)
                   ).map(([id, label]) => (
                     <button
                       key={id}
@@ -528,18 +587,79 @@ export default function DigitalTwinApp() {
                 <p className="text-xs text-slate-400">3D 表示の床をクリックしてください（ドラッグすると視点が回ります）。</p>
               </Section>
               <Range label="ロボットの半径" value={robotRadius} min={0.1} max={0.6} step={0.05} unit="m" onChange={setRobotRadius} />
+              {simMode === "coverage" && (
+                <>
+                  <Section title="往復する向き">
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          ["x", "横方向に往復"],
+                          ["z", "縦方向に往復"],
+                        ] as const
+                      ).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setLaneAxis(id)}
+                          className={`rounded-md border px-2 py-1.5 text-xs ${
+                            laneAxis === id ? "border-sky-500 bg-sky-950 text-white" : "border-slate-700 hover:bg-slate-800"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-xs text-slate-400">部屋の形や家具の置き方によって、どちらが短く済むかが変わります。</p>
+                  </Section>
+                  <Section title="再生速度">
+                    <div className="grid grid-cols-3 gap-2">
+                      {PLAYBACK_OPTIONS.map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => setPlayback(v)}
+                          className={`rounded-md border px-2 py-1.5 text-xs ${
+                            playback === v ? "border-sky-500 bg-sky-950 text-white" : "border-slate-700 hover:bg-slate-800"
+                          }`}
+                        >
+                          ×{v}
+                        </button>
+                      ))}
+                    </div>
+                  </Section>
+                </>
+              )}
               <Section title="結果">
                 <Stat label="通れる床の面積" value={`${freeArea.toFixed(1)} m²`} />
-                <Stat
-                  label="経路"
-                  value={
-                    !start || !goal
-                      ? "スタートとゴールを指定してください"
-                      : route?.path
-                        ? `${route.length.toFixed(2)} m（約 ${(route.length / ROBOT_SPEED).toFixed(1)} 秒）`
-                        : "通れる経路がありません"
-                  }
-                />
+                {simMode === "coverage" ? (
+                  coverage ? (
+                    <>
+                      <Stat
+                        label="掃除できた面積"
+                        value={`${coverage.coveredArea.toFixed(1)} / ${coverage.floorArea.toFixed(1)} m²（${(
+                          (coverage.coveredArea / Math.max(coverage.floorArea, 1e-9)) *
+                          100
+                        ).toFixed(1)}%）`}
+                      />
+                      <Stat label="取り残し" value={`${(coverage.floorArea - coverage.coveredArea).toFixed(1)} m²`} />
+                      <Stat label="走行距離" value={`${coverage.length.toFixed(1)} m`} />
+                      <Stat label="所要時間" value={`約 ${formatDuration(coverage.length / CLEAN_SPEED)}（${CLEAN_SPEED} m/s）`} />
+                    </>
+                  ) : (
+                    <Stat label="掃除" value="通れる床がありません" />
+                  )
+                ) : (
+                  <Stat
+                    label="経路"
+                    value={
+                      !start || !goal
+                        ? "スタートとゴールを指定してください"
+                        : route?.path
+                          ? `${route.length.toFixed(2)} m（約 ${(route.length / ROBOT_SPEED).toFixed(1)} 秒）`
+                          : "通れる経路がありません"
+                    }
+                  />
+                )}
                 <Stat label="仮想の障害物" value={`${obstacles.length} 個`} />
                 <div className="grid grid-cols-2 gap-2 pt-1">
                   <button type="button" className="btn-secondary" onClick={() => setObstacles([])} disabled={!obstacles.length}>
@@ -554,7 +674,7 @@ export default function DigitalTwinApp() {
                       setClickMode("start");
                     }}
                   >
-                    経路をリセット
+                    {simMode === "coverage" ? "ドックをリセット" : "経路をリセット"}
                   </button>
                 </div>
                 <label className="flex items-center gap-2 text-xs">
@@ -584,6 +704,12 @@ export default function DigitalTwinApp() {
               <Legend color="bg-red-500" label="障害物" />
               <Legend color="bg-orange-400/70" label="ぶつかる範囲" />
               <Legend color="bg-slate-500" label="未計測" />
+              {simMode === "coverage" && (
+                <>
+                  <Legend color="bg-blue-500/70" label="掃除済み" />
+                  <Legend color="bg-pink-500" label="取り残し" />
+                </>
+              )}
             </p>
           )}
         </div>

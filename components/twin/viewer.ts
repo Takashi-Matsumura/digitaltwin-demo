@@ -6,7 +6,14 @@ import type { PointCloud, Station } from "@/lib/twin/types";
 
 export type ClickTarget = "none" | "plane" | "floor";
 
-type RobotAnim = { points: THREE.Vector3[]; seg: number; along: number; speed: number; pause: number };
+type RobotAnim = { points: THREE.Vector3[]; seg: number; along: number; travelled: number; speed: number; pause: number };
+
+/** 網羅走行で、走行距離に合わせて掃除済みのマスを塗っていくための情報 */
+export type CoverageReveal = { order: Int32Array; at: Float32Array; missed: Int32Array };
+type RevealState = CoverageReveal & { data: Uint8Array; tex: THREE.DataTexture; next: number; finished: boolean };
+
+const CLEANED_RGBA = [70, 150, 255, 150];
+const MISSED_RGBA = [255, 60, 200, 210];
 
 /** three.js の描画をまとめたクラス。React からはこのクラスのメソッドだけを呼ぶ */
 export class TwinViewer {
@@ -31,6 +38,9 @@ export class TwinViewer {
   private readonly textureLoader = new THREE.TextureLoader();
 
   private gridMesh: THREE.Mesh | null = null;
+  private grid: OccupancyGrid | null = null;
+  private coverageMesh: THREE.Mesh | null = null;
+  private reveal: RevealState | null = null;
   private pathLine: THREE.Line | null = null;
   private readonly markerGroup = new THREE.Group();
   private readonly obstacleGroup = new THREE.Group();
@@ -265,6 +275,7 @@ export class TwinViewer {
       mat.dispose();
       this.gridMesh = null;
     }
+    this.grid = grid;
     if (!grid) return;
     const data = new Uint8Array(grid.nx * grid.nz * 4);
     for (let cz = 0; cz < grid.nz; cz++) {
@@ -331,26 +342,42 @@ export class TwinViewer {
     }
   }
 
-  /** 経路を表示し、ロボットを speed [m/s] で走らせる（到着後は少し待って繰り返す） */
-  setPath(path: [number, number][] | null, speed: number) {
+  /**
+   * 経路を表示し、ロボットを speed [m/s] で走らせる（到着後は少し待って繰り返す）。
+   * reveal を渡すと網羅走行として、通ったところを床に塗っていき、走り終えたら取り残しを表示する
+   */
+  setPath(path: [number, number][] | null, speed: number, reveal: CoverageReveal | null = null) {
     if (this.pathLine) {
       this.scene.remove(this.pathLine);
       this.pathLine.geometry.dispose();
+      (this.pathLine.material as THREE.Material).dispose();
       this.pathLine = null;
     }
+    this.clearCoverage();
     this.robotAnim = null;
     this.robot.visible = false;
     if (!path || path.length < 2) return;
     const pts = path.map(([x, z]) => new THREE.Vector3(x, 0.06, z));
-    this.pathLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0x40e0ff }));
-    this.pathLine.renderOrder = 3;
+    this.pathLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({ color: 0x40e0ff, transparent: true, opacity: reveal ? 0.45 : 1 }),
+    );
+    this.pathLine.renderOrder = 4;
     this.scene.add(this.pathLine);
-    this.robotAnim = { points: pts, seg: 0, along: 0, speed, pause: 0.6 };
+    if (reveal && this.grid) this.createCoverage(this.grid, reveal);
+    this.robotAnim = { points: pts, seg: 0, along: 0, travelled: 0, speed, pause: 0.6 };
     this.robot.visible = true;
     this.robot.position.set(pts[0].x, 0, pts[0].z);
   }
 
+  /** ロボットの見た目の大きさを半径 [m] に合わせる */
+  setRobotRadius(radius: number) {
+    const s = radius / 0.25;
+    this.robot.scale.set(s, 1, s);
+  }
+
   setSimVisible(visible: boolean) {
+    if (this.coverageMesh) this.coverageMesh.visible = visible;
     this.markerGroup.visible = visible;
     this.obstacleGroup.visible = visible;
     if (this.pathLine) this.pathLine.visible = visible;
@@ -358,6 +385,72 @@ export class TwinViewer {
   }
 
   // ---------- 内部処理 ----------
+
+  private createCoverage(grid: OccupancyGrid, reveal: CoverageReveal) {
+    const data = new Uint8Array(grid.nx * grid.nz * 4);
+    const tex = new THREE.DataTexture(data, grid.nx, grid.nz, THREE.RGBAFormat);
+    tex.magFilter = THREE.NearestFilter;
+    tex.needsUpdate = true;
+    const w = grid.nx * grid.cell;
+    const h = grid.nz * grid.cell;
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(w, h),
+      new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false }),
+    );
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(grid.originX + w / 2, 0.035, grid.originZ + h / 2);
+    mesh.renderOrder = 3;
+    this.coverageMesh = mesh;
+    this.reveal = { ...reveal, data, tex, next: 0, finished: false };
+    this.scene.add(mesh);
+  }
+
+  private clearCoverage() {
+    if (this.coverageMesh) {
+      this.scene.remove(this.coverageMesh);
+      this.coverageMesh.geometry.dispose();
+      const mat = this.coverageMesh.material as THREE.MeshBasicMaterial;
+      mat.map?.dispose();
+      mat.dispose();
+      this.coverageMesh = null;
+    }
+    this.reveal = null;
+  }
+
+  private paintCell(r: RevealState, k: number, rgba: number[]) {
+    const grid = this.grid!;
+    const cx = k % grid.nx;
+    const cz = Math.floor(k / grid.nx);
+    // setGrid と同じく、テクスチャの行は上下を反転して書く
+    r.data.set(rgba, ((grid.nz - 1 - cz) * grid.nx + cx) * 4);
+  }
+
+  /** 走行距離 travelled までに掃除されたマスを塗る */
+  private updateReveal(travelled: number) {
+    const r = this.reveal;
+    if (!r || !this.grid) return;
+    const before = r.next;
+    while (r.next < r.order.length && r.at[r.next] <= travelled) this.paintCell(r, r.order[r.next++], CLEANED_RGBA);
+    if (r.next !== before) r.tex.needsUpdate = true;
+  }
+
+  private finishReveal() {
+    const r = this.reveal;
+    if (!r || r.finished) return;
+    this.updateReveal(Infinity);
+    for (const k of r.missed) this.paintCell(r, k, MISSED_RGBA);
+    r.finished = true;
+    r.tex.needsUpdate = true;
+  }
+
+  private resetReveal() {
+    const r = this.reveal;
+    if (!r) return;
+    r.data.fill(0);
+    r.next = 0;
+    r.finished = false;
+    r.tex.needsUpdate = true;
+  }
 
   private createRobot() {
     const g = new THREE.Group();
@@ -436,6 +529,7 @@ export class TwinViewer {
       if (anim.pause > 0) anim.pause -= dt;
       else {
         anim.along += anim.speed * dt;
+        anim.travelled += anim.speed * dt;
         while (anim.seg < anim.points.length - 1) {
           const len = anim.points[anim.seg].distanceTo(anim.points[anim.seg + 1]);
           if (anim.along < len) break;
@@ -443,11 +537,14 @@ export class TwinViewer {
           anim.seg++;
         }
         if (anim.seg >= anim.points.length - 1) {
-          // ゴールに着いたらスタートに戻って繰り返す
+          // ゴールに着いたらスタートに戻って繰り返す。網羅走行は取り残しを見せてから、掃除の跡を消してやり直す
           anim.seg = 0;
           anim.along = 0;
-          anim.pause = 1.0;
-        }
+          anim.travelled = 0;
+          anim.pause = this.reveal ? 4.0 : 1.0;
+          this.finishReveal();
+        } else if (this.reveal?.finished) this.resetReveal();
+        this.updateReveal(anim.travelled);
         const a = anim.points[anim.seg];
         const b = anim.points[anim.seg + 1];
         const len = a.distanceTo(b) || 1;

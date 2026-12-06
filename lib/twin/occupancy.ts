@@ -113,7 +113,7 @@ export const toWorld = (g: OccupancyGrid, cx: number, cz: number): [number, numb
   g.originX + (cx + 0.5) * g.cell,
   g.originZ + (cz + 0.5) * g.cell,
 ];
-const walkable = (g: OccupancyGrid, cx: number, cz: number) =>
+export const walkable = (g: OccupancyGrid, cx: number, cz: number) =>
   cx >= 0 && cz >= 0 && cx < g.nx && cz < g.nz && g.cells[cz * g.nx + cx] === CELL_FREE;
 
 /** クリック位置が通れないマスなら、いちばん近い通れるマスに寄せる */
@@ -218,7 +218,7 @@ export function findPath(g: OccupancyGrid, start: [number, number], goal: [numbe
 }
 
 /** マスの中心どうしが、通れるマスだけを通って直線で結べるか */
-function lineOfSight(g: OccupancyGrid, a: [number, number], b: [number, number]) {
+export function lineOfSight(g: OccupancyGrid, a: [number, number], b: [number, number]) {
   const steps = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) * 3);
   for (let i = 0; i <= steps; i++) {
     const t = steps ? i / steps : 0;
